@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>匿名グループ日程調整</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; max-width: 500px; margin: 0 auto; padding: 24px 16px; color: #1f2937; background: #f9fafb; }
+    .card { background: #fff; border-radius: 12px; padding: 20px; border: 1px solid #e5e7eb; margin-bottom: 16px; }
+    h2 { font-size: 1.2rem; margin: 0 0 8px; }
+    .sub { font-size: 0.85rem; color: #6b7280; line-height: 1.5; margin: 0 0 16px; }
+    .btn { display: block; width: 100%; padding: 14px; border-radius: 10px; border: none; font-size: 0.95rem; font-weight: 700; cursor: pointer; text-align: center; text-decoration: none; }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .primary { background: #2563eb; color: #fff; }
+    .danger { background: #fee2e2; color: #b91c1c; margin-top: 16px; font-size: 0.85rem; padding: 10px; }
+    .slot-row { display: flex; justify-content: space-between; align-items: center; padding: 12px; border: 1px solid #e5e7eb; border-radius: 10px; margin-bottom: 8px; background: #fff; }
+    .badge { font-size: 0.8rem; font-weight: 700; padding: 4px 8px; border-radius: 6px; background: #dbeafe; color: #1e40af; }
+    .badge.full { background: #d1fae5; color: #065f46; }
+    .pick-btn { padding: 8px 12px; border-radius: 8px; border: none; background: #2563eb; color: #fff; font-weight: 700; cursor: pointer; font-size: 0.85rem; }
+    .pick-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .url-box { width: 100%; padding: 10px; border: 1px solid #d1d5db; border-radius: 8px; font-size: 0.8rem; margin-bottom: 12px; }
+  </style>
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+</head>
+<body>
+  <div id="app">読み込み中...</div>
+
+  <script>
+    // ===== 設定（ここを書き換える） =====
+    // Apps Script をデプロイしたときの URL（末尾が /exec のもの）
+    const API_URL = 'https://script.google.com/macros/s/ここにデプロイIDを貼る/exec';
+    // Google Cloud の OAuth クライアント ID（ウェブ アプリケーション）
+    const GOOGLE_CLIENT_ID = 'ここにクライアントIDを貼る';
+
+    const SCOPE_PARTICIPANT = 'https://www.googleapis.com/auth/calendar.freebusy';
+    const SCOPE_HOST = 'openid email https://www.googleapis.com/auth/calendar.freebusy https://www.googleapis.com/auth/calendar.events';
+    const EXPIRED_HINT = '有効期限';
+
+    const params = new URLSearchParams(location.search);
+    const ROOM_ID = params.get('room') || '';
+    const IS_HOST = params.get('host') === '1';
+    const STORAGE_PID = 'anon_pid';
+
+    let daysAhead = 7;   // サーバーから受け取った値で上書きされる
+    let hostToken = '';  // 主催者のログイン状態（メモリ上のみ保持）
+    let currentSlots = [];
+
+    /* ---------- ユーティリティ ---------- */
+
+    function esc(s) {
+      return String(s).replace(/[&<>"']/g, function(c) {
+        return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+      });
+    }
+
+    function errMsg(err) {
+      return (err && err.message) ? err.message : String(err);
+    }
+
+    function showError(err) {
+      document.getElementById('app').innerHTML =
+        '<div class="card" style="color:#b91c1c;">エラー: ' + esc(errMsg(err)) + '</div>';
+    }
+
+    function notifyError(err) {
+      alert('エラー: ' + errMsg(err));
+    }
+
+    function storageGet(key) {
+      try { return localStorage.getItem(key); } catch (e) { return null; }
+    }
+    function storageSet(key, value) {
+      try { localStorage.setItem(key, value); } catch (e) { /* 保存できない環境では無視 */ }
+    }
+
+    function getParticipantId() {
+      let pid = storageGet(STORAGE_PID);
+      if (!pid) {
+        pid = Math.random().toString(36).substring(2, 10);
+        storageSet(STORAGE_PID, pid);
+      }
+      return pid;
+    }
+
+    // Google のトークンを取得する（ボタンのクリックから直接呼ぶこと。ポップアップがブロックされないため）
+    function getToken(scope) {
+      return new Promise(function(resolve, reject) {
+        if (typeof google === 'undefined' || !google.accounts || !google.accounts.oauth2) {
+          reject(new Error('Googleの読み込みに失敗しました。ページを再読み込みしてください'));
+          return;
+        }
+        const client = google.accounts.oauth2.initTokenClient({
+          client_id: GOOGLE_CLIENT_ID,
+          scope: scope,
+          callback: function(r) {
+            if (r.error || !r.access_token) reject(new Error('Googleのログインがキャンセルされました'));
+            else resolve(r.access_token);
+          },
+          error_callback: function() {
+            reject(new Error('Googleの連携画面を開けませんでした（ポップアップを許可してください）'));
+          }
+        });
+        client.requestAccessToken();
+      });
+    }
+
+    /* ---------- API 通信 ---------- */
+
+    async function unwrap(res) {
+      if (!res.ok) throw new Error('サーバーに接続できませんでした（' + res.status + '）');
+      const json = await res.json();
+      if (!json.ok) throw new Error(json.error || '不明なエラーが発生しました');
+      return json.data;
+    }
+
+    async function apiGet(params) {
+      const qs = Object.keys(params).map(function(k) {
+        return encodeURIComponent(k) + '=' + encodeURIComponent(params[k]);
+      }).join('&');
+      const res = await fetch(API_URL + '?' + qs);
+      return unwrap(res);
+    }
+
+    // Content-Type を text/plain にして、ブラウザの事前確認（preflight）を避ける
+    async function apiPost(body) {
+      const res = await fetch(API_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify(body)
+      });
+      return unwrap(res);
+    }
+
+    /* ---------- 起動 ---------- */
+
+    window.onload = function() {
+      if (API_URL.indexOf('ここに') !== -1 || GOOGLE_CLIENT_ID.indexOf('ここに') !== -1) {
+        showError('API_URL と GOOGLE_CLIENT_ID を設定してください');
+        return;
+      }
+      if (!ROOM_ID) renderTop();
+      else if (IS_HOST) renderHostLogin();
+      else loadParticipant();
+    };
+
+    /* ---------- トップ（部屋の作成） ---------- */
+
+    function renderTop() {
+      document.getElementById('app').innerHTML =
+        '<div class="card">' +
+        '<h2>匿名日程調整</h2>' +
+        '<p class="sub">新しい日程調整の部屋を作ります。作成には主催者の Google ログインが必要です。</p>' +
+        '<button id="createBtn" class="btn primary">Googleでログインして部屋を作る</button>' +
+        '</div>';
+      document.getElementById('createBtn').addEventListener('click', createRoomFlow);
+    }
+
+    async function createRoomFlow() {
+      const btn = document.getElementById('createBtn');
+      try {
+        const token = await getToken(SCOPE_HOST);
+        const data = await apiPost({ action: 'createRoom', token: token });
+        const base = location.origin + location.pathname;
+        const partUrl = base + '?room=' + data.roomId;
+        const hostUrl = base + '?room=' + data.roomId + '&host=1';
+        document.getElementById('app').innerHTML =
+          '<div class="card">' +
+          '<h2>部屋を作成しました</h2>' +
+          '<p class="sub">参加者には次のURLを送ってください。</p>' +
+          '<input class="url-box" readonly value="' + esc(partUrl) + '">' +
+          '<a class="btn primary" href="' + esc(hostUrl) + '">主催者の管理画面を開く</a>' +
+          '<p class="sub" style="margin-top:12px; margin-bottom:0;">管理画面は、この部屋を作った Google アカウントでのみ操作できます。</p>' +
+          '</div>';
+      } catch (err) {
+        notifyError(err);
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    /* ---------- 主催者画面 ---------- */
+
+    function renderHostLogin() {
+      document.getElementById('app').innerHTML =
+        '<div class="card">' +
+        '<h2>主催者の管理画面</h2>' +
+        '<p class="sub">部屋を作成した Google アカウントでログインしてください。</p>' +
+        '<button id="hostLoginBtn" class="btn primary">Googleでログイン</button>' +
+        '</div>';
+      document.getElementById('hostLoginBtn').addEventListener('click', hostLogin);
+    }
+
+    async function hostLogin() {
+      try {
+        hostToken = await getToken(SCOPE_HOST);
+        await loadHost();
+      } catch (err) {
+        notifyError(err);
+      }
+    }
+
+    // 主催者の操作（トークンを付けて送る）
+    async function hostCall(body) {
+      if (!hostToken) throw new Error('ログインの有効期限が切れています。もう一度ログインしてください');
+      return apiPost(Object.assign({ token: hostToken, room: ROOM_ID }, body));
+    }
+
+    async function loadHost() {
+      try {
+        renderAdmin(await hostCall({ action: 'hostSummary' }));
+      } catch (err) {
+        if (errMsg(err).indexOf(EXPIRED_HINT) !== -1) {
+          hostToken = '';
+          renderHostLogin();
+          notifyError(err);
+        } else {
+          showError(err);
+        }
+      }
+    }
+
+    function renderAdmin(data) {
+      const app = document.getElementById('app');
+
+      if (data.confirmed) {
+        app.innerHTML =
+          '<div class="card">' +
+          '<h2>確定済み（管理者画面）</h2>' +
+          '<p class="sub">確定日時: <b>' + esc(data.confirmed.dateTimeLabel) + '</b><br>コード: <b>' + esc(data.confirmed.code) + '</b></p>' +
+          '<button id="resetBtn" class="btn danger">データをリセットして新しい調整を始める</button>' +
+          '</div>';
+        bindAdminReset();
+        return;
+      }
+
+      currentSlots = data.matchedSlots || [];
+      let listHtml = '';
+      if (!currentSlots.length) {
+        listHtml = '<p class="sub">まだ2人以上が合う日時がありません（相手の連携待ち、または空き枠がありません）。</p>';
+      } else {
+        currentSlots.forEach(function(s, i) {
+          const isFull = s.okCount === s.totalPeople;
+          listHtml +=
+            '<div class="slot-row">' +
+            '<div><div style="font-weight:700; font-size:0.95rem;">' + esc(s.label) + '</div>' +
+            '<span class="badge ' + (isFull ? 'full' : '') + '">' + s.okCount + ' / ' + s.totalPeople + '人 OK</span></div>' +
+            '<button class="pick-btn" data-index="' + i + '">確定</button>' +
+            '</div>';
+        });
+      }
+
+      app.innerHTML =
+        '<div class="card">' +
+        '<h2>日程の確定（管理者画面）</h2>' +
+        '<p class="sub">現在の参加連携数: <b>' + esc(data.participantCount) + '人</b>（あなたを含め計 ' + esc(data.totalPeople) + '人）<br>2人以上が合う候補を人数順に表示しています。</p>' +
+        listHtml +
+        '<button id="resetBtn" class="btn danger">参加データをリセット</button>' +
+        '</div>';
+
+      app.querySelectorAll('.pick-btn').forEach(function(b) {
+        b.addEventListener('click', function() {
+          doConfirm(currentSlots[Number(b.getAttribute('data-index'))]);
+        });
+      });
+      bindAdminReset();
+    }
+
+    function bindAdminReset() {
+      const r = document.getElementById('resetBtn');
+      if (r) r.addEventListener('click', doReset);
+    }
+
+    function doConfirm(slot) {
+      if (!slot) return;
+      if (!confirm(slot.label + ' で確定しますか？')) return;
+      hostCall({ action: 'confirm', startIso: slot.startIso, endIso: slot.endIso })
+        .then(function() {
+          alert('確定しました！あなたのカレンダーに登録されました。');
+          loadHost();
+        })
+        .catch(function(err) {
+          notifyError(err);
+          loadHost(); // 候補が無効になった場合などに一覧を最新化する
+        });
+    }
+
+    function doReset() {
+      if (!confirm('集まった日程データと確定状態をすべてリセットしますか？')) return;
+      hostCall({ action: 'reset' })
+        .then(loadHost)
+        .catch(function(err) {
+          notifyError(err);
+          loadHost();
+        });
+    }
+
+    /* ---------- 参加者画面 ---------- */
+
+    async function loadParticipant() {
+      try {
+        renderParticipant(await apiGet({ action: 'state', room: ROOM_ID }));
+      } catch (err) {
+        showError(err);
+      }
+    }
+
+    function renderParticipant(state) {
+      const app = document.getElementById('app');
+      daysAhead = state.daysAhead || daysAhead;
+
+      if (state.confirmed) {
+        app.innerHTML =
+          '<div class="card" style="text-align:center;">' +
+          '<div style="color:#059669; font-weight:700; margin-bottom:8px;">日程が確定しました</div>' +
+          '<div style="font-size:1.15rem; font-weight:700; margin-bottom:12px;">' + esc(state.confirmed.dateTimeLabel) + '</div>' +
+          '<div style="font-size:0.85rem; color:#6b7280; margin-bottom:16px;">予約コード: <b>' + esc(state.confirmed.code) + '</b></div>' +
+          '<a class="btn primary" href="' + esc(state.confirmed.gcalUrl) + '" target="_blank" rel="noopener">自分のGoogleカレンダーに保存</a>' +
+          '</div>';
+        return;
+      }
+
+      const sentNote = storageGet('anon_sent_' + ROOM_ID) === '1'
+        ? '<p style="color:#059669; font-size:0.85rem; font-weight:700;">✓ あなたの空き状況は送信済みです（再送信で更新できます）</p>'
+        : '';
+
+      app.innerHTML =
+        '<div class="card">' +
+        '<h2>匿名日程調整</h2>' +
+        '<p class="sub">下のボタンを押すと、Googleカレンダーの「予定が入っている時間帯」だけが匿名で自動送信されます。<br><b>※ 名前・メールアドレス・予定の内容は一切送信されません。</b></p>' +
+        sentNote +
+        '<button id="connectBtn" class="btn primary">Googleカレンダーを匿名で連携</button>' +
+        '<p class="sub" style="margin-top:12px; margin-bottom:0;">現在の連携済み人数: <b>' + esc(state.partCount) + '人</b></p>' +
+        '</div>';
+
+      document.getElementById('connectBtn').addEventListener('click', connectAndSend);
+    }
+
+    async function connectAndSend() {
+      const btn = document.getElementById('connectBtn');
+      if (btn) btn.disabled = true;
+      try {
+        // クリックの直後に呼ぶ必要があるため、先頭でトークンを取得する
+        const token = await getToken(SCOPE_PARTICIPANT);
+        const busy = await fetchBusy(token);
+        await apiPost({ action: 'submitBusy', room: ROOM_ID, participantId: getParticipantId(), busy: busy });
+        storageSet('anon_sent_' + ROOM_ID, '1');
+        alert('空き状況だけを匿名で送信しました！');
+        loadParticipant();
+      } catch (err) {
+        notifyError(err);
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    // 失敗時は例外にする（空の予定として送ると誤った候補が出るため）
+    async function fetchBusy(token) {
+      const now = new Date();
+      const end = new Date(now.getTime() + (daysAhead + 1) * 24 * 60 * 60 * 1000);
+      const res = await fetch('https://www.googleapis.com/calendar/v3/freeBusy', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          timeMin: now.toISOString(),
+          timeMax: end.toISOString(),
+          items: [{ id: 'primary' }]
+        })
+      });
+      const data = await res.json().catch(function() { return {}; });
+      if (!res.ok) {
+        throw new Error('カレンダー情報の取得に失敗しました（' + res.status + '）');
+      }
+      const cal = data.calendars && data.calendars.primary;
+      if (!cal) {
+        throw new Error('カレンダー情報が取得できませんでした');
+      }
+      if (cal.errors && cal.errors.length) {
+        throw new Error('カレンダー情報にエラーがあります: ' + (cal.errors[0].reason || 'unknown'));
+      }
+      return (cal.busy || []).map(function(b) {
+        return { start: new Date(b.start).getTime(), end: new Date(b.end).getTime() };
+      });
+    }
+  </script>
+</body>
+</html>
